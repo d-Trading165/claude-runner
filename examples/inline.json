@@ -1,0 +1,9 @@
+{
+  "shell": "powershell",
+  "command": [
+    "Get-ComputerInfo -Property OsName, OsVersion | Format-List",
+    "Get-PSDrive -PSProvider FileSystem"
+  ],
+  "timeout": 60,
+  "env": { "EXAMPLE_FLAG": "1" }
+}
