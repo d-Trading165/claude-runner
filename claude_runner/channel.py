@@ -98,6 +98,8 @@ def _kill_tree(proc):
 class ChannelLock:
     """File-based lock so separate processes (submit.py) see the same owner."""
 
+    RELEASE_WAIT_SEC = 1.0
+
     def __init__(self, channel_root):
         self.path = Path(channel_root) / "channel.lock"
 
@@ -134,11 +136,22 @@ class ChannelLock:
         return True, project
 
     def release(self):
-        try:
-            self.path.unlink()
-            return True
-        except FileNotFoundError:
-            return False
+        """Remove the lock file. True if it was removed, False if there was none (or it stayed busy).
+
+        Windows refuses to delete a file while another thread or process has it open, and the
+        dashboard and `submit.py status` open this one to read it. A read lasts well under a
+        millisecond, so keep trying for up to a second instead of failing the caller."""
+        deadline = time.monotonic() + self.RELEASE_WAIT_SEC
+        while True:
+            try:
+                self.path.unlink()
+                return True
+            except FileNotFoundError:
+                return False
+            except PermissionError:
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.002)
 
 
 class Channel:

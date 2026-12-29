@@ -1,6 +1,8 @@
 """Job-file naming rules and the file-based project lock."""
 import json
+import sys
 import threading
+import time
 
 import pytest
 
@@ -97,3 +99,60 @@ def test_only_one_of_many_racing_projects_wins(tmp_path):
     winners = [i for i, won in results.items() if won]
     assert len(winners) == 1
     assert ChannelLock(tmp_path).owner() == f"proj{winners[0]}"
+
+
+# On Windows a file cannot be deleted while someone has it open, and the dashboard and
+# `submit.py status` open the lock file to read it. A release that met a reader used to raise,
+# which the watcher reported as a crash, leaving the channel locked.
+def hold_open(path, seconds):
+    handle = open(path, "r", encoding="utf-8")
+    timer = threading.Timer(seconds, handle.close)
+    timer.start()
+    return timer
+
+
+def test_release_waits_for_a_reader_to_let_go_of_the_lock_file(tmp_path):
+    lock = ChannelLock(tmp_path)
+    lock.acquire("website")
+    timer = hold_open(lock.path, 0.15)
+    try:
+        assert lock.release() is True
+        assert lock.owner() is None and lock.release() is False
+    finally:
+        timer.join()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="only Windows keeps an open file from being deleted")
+def test_release_gives_up_quietly_when_the_lock_file_stays_busy(tmp_path, monkeypatch):
+    monkeypatch.setattr(ChannelLock, "RELEASE_WAIT_SEC", 0.1)
+    lock = ChannelLock(tmp_path)
+    lock.acquire("website")
+    timer = hold_open(lock.path, 0.6)
+    try:
+        assert lock.release() is False                          # no exception, and the lock is intact
+        assert lock.owner() == "website"
+    finally:
+        timer.join()
+    assert lock.release() is True
+
+
+def test_release_holds_up_under_a_steady_stream_of_readers(tmp_path):
+    lock = ChannelLock(tmp_path)
+    stop = threading.Event()
+
+    def reader():                                               # what a dashboard refresh does
+        while not stop.is_set():
+            lock.owner()
+            time.sleep(0.001)
+
+    readers = [threading.Thread(target=reader) for _ in range(3)]
+    for t in readers:
+        t.start()
+    try:
+        for _ in range(100):
+            assert lock.acquire("website") == (True, "website")
+            assert lock.release() is True
+    finally:
+        stop.set()
+        for t in readers:
+            t.join()

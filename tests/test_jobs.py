@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+import claude_runner.channel as channel_mod
 from conftest import needs_powershell, read_log
 
 ALLOW_INLINE = {"permissions": {"user": {"allow_inline_commands": True}}}
@@ -23,7 +24,9 @@ def test_ok_job_leaves_script_output_and_result(make_channel, run_job):
 
     assert entry["status"] == "ok" and entry["exit_code"] == 0
     assert entry["project"] == "website" and entry["job"] == "build.ps1"
-    assert entry["profile"] == "user" and entry["shell"] == "powershell" and entry["elevated"] is False
+    assert entry["profile"] == "user" and entry["shell"] == "powershell"
+    # "elevated" records the rights the job really had: true when the runner itself is an admin process
+    assert entry["elevated"] is channel_mod.is_elevated()
     out = job_dir(entry)
     assert out.parent == ch.output_dir and out.name.endswith("__website__build")
     assert (out / "build.ps1").exists()                       # the job file travels with its output
@@ -261,3 +264,18 @@ def test_history_and_totals_survive_a_restart(config, make_channel, run_job):
     again = make_channel()
     assert again.totals == {"ok": 0, "failed": 1, "rejected": 1}
     assert [e["status"] for e in again.history] == ["rejected", "denied"]
+
+
+# ------------------------------------------------- runner already admin ---
+@needs_powershell
+def test_runner_that_is_already_admin_runs_jobs_directly(monkeypatch, config, make_channel, run_job):
+    """Started "as administrator" (or on a CI machine), there is no UAC prompt to raise: both profiles
+    run in the runner's own process tree, and history records that the job had admin rights."""
+    monkeypatch.setattr(channel_mod, "is_elevated", lambda: True)
+    ch = make_channel()
+    entry = run_job(ch, "website__as_user.ps1", "Write-Output 'ok'\n")
+    assert entry["status"] == "ok" and entry["profile"] == "user" and entry["elevated"] is True
+
+    config.set_admin("ch1", True)
+    entry = run_job(ch, "website__as_admin.ps1", "Write-Output 'ok'\n")      # never_elevate would fail a UAC attempt
+    assert entry["status"] == "ok" and entry["profile"] == "admin" and entry["elevated"] is True
